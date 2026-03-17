@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Twin Trails - Free HTML5 Game</title>
+  <meta name="description" content="Play Twin Trails - Tap to swap control between two runners racing side by side through dense jungle terrain.">
+  <link rel="canonical" href="https://balinti.github.io/twin-trails/">
+  <meta name="robots" content="index,follow,max-image-preview:large">
+  <meta name="theme-color" content="#0d1a0d">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Twin Trails - Free HTML5 Game">
+  <meta property="og:description" content="Tap to flip the vine link HIGH or LOW — dodge stumps and branches in this endless jungle runner!">
+  <meta property="og:url" content="https://balinti.github.io/twin-trails/">
+  <meta property="og:image" content="https://balinti.github.io/twin-trails/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Twin Trails - Free HTML5 Game">
+  <meta name="twitter:description" content="Tap to flip the vine link HIGH or LOW. Survive the jungle in this hyper-casual runner!">
+  <meta name="twitter:image" content="https://balinti.github.io/twin-trails/og-image.png">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"VideoGame","name":"Twin Trails","description":"Tap to flip the vine link between high and low to dodge obstacles in this endless jungle runner.","url":"https://balinti.github.io/twin-trails/","genre":"Hyper-casual","playMode":"SinglePlayer","applicationCategory":"Game"}</script>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      background: #09140a;
+      color: #b8e090;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+    #game-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      touch-action: manipulation;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    #how-to {
+      width: 100%; max-width: 420px;
+      padding: 10px 16px 20px;
+      font-size: 0.72rem;
+      color: #4a6a40;
+      line-height: 1.65;
+    }
+    #how-to h2 { font-size: 0.78rem; margin-bottom: 4px; color: #6a9060; }
+  </style>
+</head>
+<body>
+<div id="game-wrap"><canvas id="c"></canvas></div>
+<div id="how-to">
+  <h2>How to Play Twin Trails</h2>
+  <p>Tap (or press Space) to flip the vine link HIGH or LOW. Stumps block the low path — go HIGH to clear them. Hanging branches block the high path — go LOW to slip under. Collect glowing Link Orbs to build your combo multiplier. Survive as long as possible!</p>
+</div>
+<script>
+'use strict';
+// ── Canvas ──────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const wrap   = document.getElementById('game-wrap');
+let W, H, DPR;
+
+function resize() {
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.width  = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // Re-anchor link if mid-game
+  if (typeof linkY !== 'undefined') {
+    linkTargetY = linkIsHigh ? H * HIGH_YF : H * LOW_YF;
+  }
+}
+resize();
+new ResizeObserver(resize).observe(wrap);
+
+// ── Constants ────────────────────────────────────────────────────────────────
+const LS_KEY    = 'ttlf_best';
+const DET_XF    = 0.24;   // runner detection x as fraction of W
+const HIGH_YF   = 0.38;   // HIGH lane y
+const LOW_YF    = 0.68;   // LOW lane y
+const MID_YF    = (HIGH_YF + LOW_YF) / 2;
+const MAX_SEG   = 3;
+const INVU_MS   = 650;
+const FREEZE_MS = 70;
+
+// ── State ────────────────────────────────────────────────────────────────────
+let phase = 'start';
+let score, best, segments, combo, mult, maxCombo;
+let linkIsHigh, linkY, linkVY, linkTargetY;
+let obstacles, orbs, particles, bgShapes;
+let gameMs, invuMs, freezeMs, spawnTimer;
+let shakeAmt, bgHue;
+let repairOrb, repairOrbAt;
+let challengeScore = 0;
+
+{
+  const s = parseInt(new URLSearchParams(location.search).get('score') || '0');
+  if (s > 0) challengeScore = s;
+}
+best = parseInt(localStorage.getItem(LS_KEY) || '0');
+
+// ── Difficulty ───────────────────────────────────────────────────────────────
+function getDiff(t) {
+  const d = 1 - Math.exp(-t / 35);
+  return {
+    speed:        220 + 260 * d,
+    interval:     Math.max(0.38, 0.78 - 0.34 * d),
+    doubleChance: t > 25 ? Math.min(0.35, (t - 25) / 25 * 0.35) : 0,
+    orbChance:    0.10 + 0.18 * d
+  };
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+function rnd(lo, hi) { return lo + Math.random() * (hi - lo); }
+
+function burst(x, y, col, n, spd) {
+  n   = n   || 10;
+  spd = spd || 120;
+  for (let i = 0; i < n; i++) {
+    const a = rnd(0, Math.PI * 2);
+    const s = rnd(spd * 0.5, spd);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      r: rnd(2, 5), col,
+      life: rnd(0.35, 0.7), maxLife: 0.7
+    });
+  }
+}
+
+function leafBurst(x, y) {
+  for (let i = 0; i < 9; i++) {
+    const a = rnd(0, Math.PI * 2);
+    const s = rnd(50, 190);
+    const h = rnd(85, 150);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      r: rnd(3, 7),
+      col: `hsl(${h},80%,55%)`,
+      life: rnd(0.4, 0.85), maxLife: 0.85
+    });
+  }
+}
+
+function shake(mag) { shakeAmt = Math.max(shakeAmt, mag); }
+
+// ── Background ───────────────────────────────────────────────────────────────
+function initBg() {
+  bgShapes = [];
+  const specs = [
+    { spd: 0.13, count: 9,  yF: 0.10, wlo: 28, whi: 65, hlo: 80, hhi: 160, lum: 14 },
+    { spd: 0.28, count: 7,  yF: 0.22, wlo: 20, whi: 50, hlo: 55, hhi: 110, lum: 18 },
+    { spd: 0.52, count: 11, yF: 0.52, wlo: 15, whi: 38, hlo: 22, hhi: 55,  lum: 22 },
+  ];
+  for (const s of specs) {
+    for (let i = 0; i < s.count; i++) {
+      bgShapes.push({
+        x:   rnd(0, W),
+        y:   H * s.yF,
+        w:   rnd(s.wlo, s.whi),
+        h:   rnd(s.hlo, s.hhi),
+        spd: s.spd,
+        lum: s.lum,
+        hue: rnd(105, 155)
+      });
+    }
+  }
+}
+
+// ── Reset ────────────────────────────────────────────────────────────────────
+function resetGame() {
+  score        = 0;
+  segments     = MAX_SEG;
+  combo        = 0;
+  mult         = 1;
+  maxCombo     = 0;
+  linkIsHigh   = true;
+  linkTargetY  = H * HIGH_YF;
+  linkY        = H * HIGH_YF;
+  linkVY       = 0;
+  obstacles    = [];
+  orbs         = [];
+  particles    = [];
+  gameMs       = 0;
+  invuMs       = 0;
+  freezeMs     = 0;
+  shakeAmt     = 0;
+  spawnTimer   = 0.6;   // small head-start before first obstacle
+  repairOrb    = null;
+  repairOrbAt  = rnd(45000, 72000);
+  initBg();
+}
+
+// ── Spawn ────────────────────────────────────────────────────────────────────
+function spawnRow() {
+  const t   = gameMs / 1000;
+  const d   = getDiff(t);
+  const spd = d.speed;
+
+  const isHighObs = Math.random() < 0.5;        // obstacle in HIGH lane?
+  const type      = isHighObs ? 'branch' : 'stump';
+  const cy        = isHighObs ? H * HIGH_YF : H * LOW_YF;
+  const ow        = type === 'stump' ? rnd(18, 32) : rnd(38, 78);
+  const oh        = type === 'stump' ? rnd(28, 52) : rnd(12, 22);
+  obstacles.push({ cx: W + 60, cy, ow, oh, type, spd, passed: false });
+
+  // Orb
+  if (Math.random() < d.orbChance) {
+    const orbHigh = Math.random() < 0.5;
+    orbs.push({
+      cx: W + 60 + rnd(55, 155),
+      cy: orbHigh ? H * HIGH_YF : H * LOW_YF,
+      isHigh: orbHigh,
+      r: 12, spd,
+      pulse: rnd(0, Math.PI * 2),
+      done: false
+    });
+  }
+
+  // Double row after 25s
+  if (Math.random() < d.doubleChance) {
+    const t2 = Math.random() < 0.5 ? 'branch' : 'stump';
+    const h2 = t2 === 'branch';
+    const c2 = h2 ? H * HIGH_YF : H * LOW_YF;
+    obstacles.push({
+      cx: W + 60 + rnd(55, 110),
+      cy: c2,
+      ow: t2 === 'stump' ? rnd(18,32) : rnd(38,78),
+      oh: t2 === 'stump' ? rnd(28,52) : rnd(12,22),
+      type: t2, spd, passed: false
+    });
+  }
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function doFlip() {
+  if (freezeMs > 0) return;
+  linkIsHigh  = !linkIsHigh;
+  linkTargetY = linkIsHigh ? H * HIGH_YF : H * LOW_YF;
+  // spring impulse toward target
+  linkVY = (linkTargetY - linkY) * 14;
+  leafBurst(W * DET_XF, linkY);
+  shake(3);
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const py   = (e.clientY - rect.top)  / rect.height * H;
+  const px   = (e.clientX - rect.left) / rect.width  * W;
+
+  if (phase === 'start') { phase = 'playing'; resetGame(); return; }
+  if (phase === 'gameover') {
+    if (Math.abs(py - H * 0.66) < 32 && Math.abs(px - W / 2) < 116) {
+      phase = 'playing'; resetGame();
+    } else if (Math.abs(py - H * 0.76) < 22 && Math.abs(px - W / 2) < 82) {
+      doShare();
+    }
+    return;
+  }
+  doFlip();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code !== 'Space' && e.code !== 'Enter') return;
+  e.preventDefault();
+  if (phase === 'playing')  doFlip();
+  else if (phase === 'start')    { phase = 'playing'; resetGame(); }
+  else if (phase === 'gameover') { phase = 'playing'; resetGame(); }
+});
+
+// ── Share ─────────────────────────────────────────────────────────────────────
+function doShare() {
+  const url  = `https://balinti.github.io/twin-trails/?score=${score}`;
+  const text = `I scored ${score} in Twin Trails! Can you beat it? ${url}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Twin Trails', text, url }).catch(() => {});
+  } else {
+    try { navigator.clipboard.writeText(text); } catch (_) {}
+    window.open(`https://twitter.com/intent/tweet?text=${encodeURIComponent(text)}`, '_blank');
+  }
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (freezeMs > 0) { freezeMs -= dt * 1000; return; }
+
+  gameMs += dt * 1000;
+  bgHue   = 120 + gameMs * 0.004 % 240;
+
+  const t   = gameMs / 1000;
+  const d   = getDiff(t);
+  const detX = W * DET_XF;
+
+  // Link spring physics
+  const diff   = linkTargetY - linkY;
+  linkVY = linkVY * 0.70 + diff * 16 * dt;
+  linkY += linkVY;
+
+  if (invuMs > 0) invuMs -= dt * 1000;
+
+  // Spawn timer
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) { spawnRow(); spawnTimer = d.interval; }
+
+  // Repair orb
+  if (!repairOrb && segments < MAX_SEG && gameMs >= repairOrbAt) {
+    repairOrb = {
+      cx: W + 60,
+      cy: linkIsHigh ? H * LOW_YF : H * HIGH_YF,
+      r: 14, spd: d.speed * 0.82, pulse: 0
+    };
+  }
+
+  const linkHigh = linkY < H * MID_YF;
+
+  // Scroll bg
+  for (const s of bgShapes) {
+    s.x -= d.speed * s.spd * dt;
+    if (s.x + s.w < 0) s.x = W + s.w * 0.5;
+  }
+
+  // Obstacles
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const ob = obstacles[i];
+    ob.cx -= ob.spd * dt;
+
+    // Passed the runner?
+    if (!ob.passed && ob.cx + ob.ow / 2 < detX - 6) {
+      ob.passed = true;
+      score++;
+      if (score > best) { best = score; localStorage.setItem(LS_KEY, best); }
+    }
+
+    // Collision
+    if (!ob.passed && invuMs <= 0) {
+      const obHigh  = ob.type === 'branch';
+      const overlap = ob.cx - ob.ow / 2 <= detX + 8 && ob.cx + ob.ow / 2 >= detX - 8;
+      if (overlap && linkHigh === obHigh) {
+        ob.passed = true;
+        segments--;
+        combo = 0; mult = 1;
+        invuMs   = INVU_MS;
+        freezeMs = FREEZE_MS;
+        shake(segments === 0 ? 22 : 12);
+        burst(detX, linkY, 'hsl(0,100%,70%)',  16, 170);
+        burst(detX, linkY, 'hsl(30,100%,65%)',  8,  80);
+        if (segments <= 0) phase = 'gameover';
+      }
+    }
+
+    if (ob.cx + ob.ow / 2 < -10) obstacles.splice(i, 1);
+  }
+
+  // Orbs
+  for (let i = orbs.length - 1; i >= 0; i--) {
+    const orb = orbs[i];
+    orb.cx -= orb.spd * dt;
+    orb.pulse += dt * 3.2;
+
+    if (!orb.done) {
+      const near = Math.abs(orb.cx - detX) < orb.r + 22;
+      if (near && linkHigh === orb.isHigh) {
+        orb.done = true;
+        combo++;
+        if (combo > maxCombo) maxCombo = combo;
+        mult = 1 + Math.floor(combo / 2);
+        const pts = 10 * mult;
+        score += pts;
+        if (score > best) { best = score; localStorage.setItem(LS_KEY, best); }
+        burst(orb.cx, orb.cy, 'hsl(55,100%,75%)',   12, 155);
+        burst(orb.cx, orb.cy, `hsl(${bgHue},90%,70%)`, 6, 75);
+        shake(4);
+      }
+    }
+    if (orb.cx + orb.r < -10) orbs.splice(i, 1);
+  }
+
+  // Repair orb
+  if (repairOrb) {
+    repairOrb.cx -= repairOrb.spd * dt;
+    repairOrb.pulse += dt * 4;
+    const rHigh = repairOrb.cy < H * MID_YF;
+    const near  = Math.abs(repairOrb.cx - detX) < repairOrb.r + 22;
+    if (near && linkHigh === rHigh) {
+      segments = Math.min(MAX_SEG, segments + 1);
+      burst(repairOrb.cx, repairOrb.cy, 'hsl(120,100%,65%)', 18, 180);
+      shake(5);
+      repairOrb = null;
+    } else if (repairOrb && repairOrb.cx + repairOrb.r < -10) {
+      repairOrb = null;
+    }
+  }
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.87; p.vy *= 0.87;
+    p.vy += 90 * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  if (shakeAmt > 0.25) shakeAmt *= 0.78; else shakeAmt = 0;
+}
+
+// ── Draw helpers ──────────────────────────────────────────────────────────────
+function drawBg() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0,   `hsl(${bgHue + 20},32%,7%)`);
+  g.addColorStop(0.55, `hsl(${bgHue},22%,10%)`);
+  g.addColorStop(1,    `hsl(${bgHue - 10},28%,7%)`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  for (const s of bgShapes) {
+    ctx.fillStyle = `hsla(${s.hue},55%,${s.lum}%,0.9)`;
+    // trunk
+    ctx.fillRect(s.x + s.w / 2 - 3.5, s.y, 7, s.h);
+    // canopy
+    ctx.beginPath();
+    ctx.arc(s.x + s.w / 2, s.y, s.w / 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Lane guide lines
+  ctx.setLineDash([7, 11]);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = `hsla(${bgHue},55%,38%,0.22)`;
+  ctx.beginPath(); ctx.moveTo(0, H * HIGH_YF + 4); ctx.lineTo(W, H * HIGH_YF + 4); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, H * LOW_YF  + 4); ctx.lineTo(W, H * LOW_YF  + 4); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawRunners() {
+  const x    = W * DET_XF;
+  const hy   = H * HIGH_YF;
+  const ly   = H * LOW_YF;
+  const tick = Date.now() * 0.006;
+  const linkHigh = linkY < H * MID_YF;
+
+  function drawRunner(rx, ry, active) {
+    ctx.save();
+    ctx.globalAlpha = active ? 1 : 0.28;
+    ctx.fillStyle   = `hsl(${bgHue + 45},75%,62%)`;
+    ctx.shadowColor = `hsl(${bgHue + 45},100%,68%)`;
+    ctx.shadowBlur  = active ? 14 : 0;
+    // Head
+    ctx.beginPath(); ctx.arc(rx, ry - 30, 7, 0, Math.PI * 2); ctx.fill();
+    // Body
+    ctx.beginPath(); ctx.ellipse(rx, ry - 16, 5.5, 10, 0, 0, Math.PI * 2); ctx.fill();
+    // Legs
+    const la = Math.sin(tick) * 0.55;
+    ctx.lineWidth = 3; ctx.strokeStyle = ctx.fillStyle; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(rx, ry - 8);
+    ctx.lineTo(rx - 5 * Math.sin(la), ry + 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(rx, ry - 8);
+    ctx.lineTo(rx + 5 * Math.sin(la), ry + 7); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Invulnerability blink
+  const blink = invuMs > 0 && Math.floor(invuMs / 80) % 2 === 0;
+  if (!blink) {
+    drawRunner(x - 10, hy, linkHigh);
+    drawRunner(x + 10, ly, !linkHigh);
+  }
+}
+
+function drawLink() {
+  const blink = invuMs > 0 && Math.floor(invuMs / 80) % 2 === 0;
+  if (blink) return;
+
+  const x   = W * DET_XF;
+  const hy  = H * HIGH_YF;
+  const ly  = H * LOW_YF;
+  const lx  = x;
+  const ly2 = linkY;
+  const t   = Date.now() * 0.003;
+
+  // Danger vignette at 1 segment
+  if (segments === 1) {
+    const a  = 0.38 + 0.22 * Math.sin(Date.now() * 0.008);
+    const vg = ctx.createRadialGradient(W/2, H/2, H*0.18, W/2, H/2, H*0.72);
+    vg.addColorStop(0, 'transparent');
+    vg.addColorStop(1, `hsla(0,100%,50%,${a})`);
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  const segCol = segments === 3 ? `hsl(${bgHue},92%,62%)` :
+                 segments === 2 ? `hsl(50,92%,62%)`        : `hsl(0,92%,62%)`;
+
+  // Elastic vine bezier: from high runner → link node → low runner
+  ctx.save();
+  ctx.strokeStyle = segCol;
+  ctx.shadowColor = segCol;
+  ctx.shadowBlur  = 12;
+  ctx.lineWidth   = 3;
+  ctx.lineCap     = 'round';
+  const wobble    = Math.sin(t) * 4;
+  ctx.beginPath();
+  ctx.moveTo(lx - 10, hy);
+  ctx.bezierCurveTo(
+    lx - 5,  ly2 - 18 + wobble,
+    lx + 5,  ly2 + 18 + wobble,
+    lx + 10, ly
+  );
+  ctx.stroke();
+  ctx.restore();
+
+  // Link node dot
+  ctx.save();
+  ctx.beginPath(); ctx.arc(lx, ly2, 8, 0, Math.PI * 2);
+  ctx.fillStyle   = segCol;
+  ctx.shadowColor = segCol;
+  ctx.shadowBlur  = 16;
+  ctx.fill();
+  ctx.restore();
+
+  // Segment pips above link
+  for (let i = 0; i < MAX_SEG; i++) {
+    const px = lx + (i - 1) * 20;
+    const py = ly2 - 24;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.fillStyle   = i < segments ? segCol : 'rgba(255,255,255,0.12)';
+    ctx.shadowColor = segCol;
+    ctx.shadowBlur  = i < segments ? 9 : 0;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawObstacles() {
+  for (const ob of obstacles) {
+    const x = ob.cx - ob.ow / 2, y = ob.cy - ob.oh / 2;
+    if (ob.type === 'stump') {
+      ctx.save();
+      ctx.fillStyle   = `hsl(${bgHue - 45},52%,32%)`;
+      ctx.shadowColor = `hsl(${bgHue - 45},70%,42%)`;
+      ctx.shadowBlur  = 6;
+      ctx.fillRect(x, y, ob.ow, ob.oh);
+      ctx.fillStyle = `hsl(${bgHue - 35},60%,42%)`;
+      ctx.fillRect(x, y, ob.ow, 5);
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.fillStyle   = `hsl(${bgHue + 25},42%,22%)`;
+      ctx.shadowColor = `hsl(${bgHue + 25},65%,36%)`;
+      ctx.shadowBlur  = 6;
+      ctx.fillRect(x, y, ob.ow, ob.oh);
+      // Hanging vine details
+      for (let v = 0; v < 4; v++) {
+        const vx = x + (ob.ow / 5) * v + ob.ow / 10;
+        ctx.fillStyle = `hsl(${bgHue + 10},55%,28%)`;
+        ctx.fillRect(vx - 1.5, y + ob.oh, 3, rnd(8, 22));
+      }
+      ctx.restore();
+    }
+  }
+}
+
+function drawOrbs() {
+  for (const orb of orbs) {
+    if (orb.done) continue;
+    const pulse = Math.sin(orb.pulse) * 3;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(orb.cx, orb.cy, orb.r + pulse, 0, Math.PI * 2);
+    ctx.fillStyle   = 'hsl(55,100%,74%)';
+    ctx.shadowColor = 'hsl(55,100%,80%)';
+    ctx.shadowBlur  = 20;
+    ctx.fill();
+    ctx.beginPath(); ctx.arc(orb.cx, orb.cy, (orb.r + pulse) * 0.5, 0, Math.PI * 2);
+    ctx.fillStyle = 'white';
+    ctx.shadowBlur = 4;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (repairOrb) {
+    const pulse = Math.sin(repairOrb.pulse) * 4;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(repairOrb.cx, repairOrb.cy, repairOrb.r + pulse, 0, Math.PI * 2);
+    ctx.fillStyle   = 'hsl(120,100%,58%)';
+    ctx.shadowColor = 'hsl(120,100%,68%)';
+    ctx.shadowBlur  = 22;
+    ctx.fill();
+    ctx.strokeStyle = 'hsl(120,100%,36%)';
+    ctx.lineWidth   = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(repairOrb.cx, repairOrb.cy - 7); ctx.lineTo(repairOrb.cx, repairOrb.cy + 7);
+    ctx.moveTo(repairOrb.cx - 7, repairOrb.cy); ctx.lineTo(repairOrb.cx + 7, repairOrb.cy);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawParticles() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of particles) {
+    const a = p.life / p.maxLife;
+    ctx.globalAlpha = a * 0.88;
+    ctx.fillStyle   = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * Math.max(0, a), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.restore();
+}
+
+function drawHUD() {
+  // Score
+  ctx.save();
+  ctx.textAlign     = 'left';
+  ctx.textBaseline  = 'top';
+  ctx.font          = `bold ${W * 0.105}px 'Segoe UI', sans-serif`;
+  ctx.fillStyle     = 'rgba(255,255,255,0.95)';
+  ctx.shadowColor   = `hsl(${bgHue},100%,62%)`;
+  ctx.shadowBlur    = 14;
+  ctx.fillText(score, W * 0.06, H * 0.025);
+  ctx.restore();
+
+  // Best
+  ctx.save();
+  ctx.textAlign    = 'left'; ctx.textBaseline = 'top';
+  ctx.fillStyle    = 'rgba(255,255,255,0.32)';
+  ctx.font         = `${W * 0.032}px 'Segoe UI', sans-serif`;
+  ctx.fillText(`Best: ${best}`, W * 0.06, H * 0.132);
+  ctx.restore();
+
+  // Combo mult
+  if (mult > 1) {
+    ctx.save();
+    ctx.textAlign    = 'left'; ctx.textBaseline = 'top';
+    ctx.font         = `bold ${W * 0.062}px 'Segoe UI', sans-serif`;
+    ctx.fillStyle    = 'hsl(55,100%,68%)';
+    ctx.shadowColor  = 'hsl(55,100%,68%)';
+    ctx.shadowBlur   = 12;
+    ctx.fillText(`×${mult}`, W * 0.06, H * 0.162);
+    ctx.restore();
+  }
+
+  // Link height label (right)
+  ctx.save();
+  ctx.textAlign    = 'right'; ctx.textBaseline = 'top';
+  const lhCol      = `hsl(${bgHue},90%,68%)`;
+  ctx.fillStyle    = lhCol;
+  ctx.shadowColor  = lhCol;
+  ctx.shadowBlur   = 8;
+  ctx.font         = `bold ${W * 0.037}px 'Segoe UI', sans-serif`;
+  ctx.fillText(linkIsHigh ? '▲ HIGH' : '▼ LOW', W * 0.94, H * 0.025);
+  ctx.restore();
+
+  // Challenge target
+  if (challengeScore > 0 && score < challengeScore) {
+    ctx.save();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(255,228,40,0.7)';
+    ctx.font      = `${W * 0.029}px 'Segoe UI', sans-serif`;
+    ctx.fillText(`Beat ${challengeScore}!`, W / 2, H * 0.025);
+    ctx.restore();
+  }
+}
+
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y, x + w, y + r, r); ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r); ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x, y + h, x, y + h - r, r); ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r); ctx.closePath();
+}
+
+// ── Screens ───────────────────────────────────────────────────────────────────
+function drawStart() {
+  bgHue = (120 + Date.now() * 0.004) % 360;
+  drawBg();
+
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `bold ${W * 0.135}px 'Segoe UI', sans-serif`;
+  ctx.fillStyle   = `hsl(${bgHue},100%,68%)`;
+  ctx.shadowColor = `hsl(${bgHue},100%,68%)`;
+  ctx.shadowBlur  = 32;
+  ctx.fillText('TWIN', W / 2, H * 0.295);
+  ctx.fillStyle   = `hsl(${bgHue + 55},100%,70%)`;
+  ctx.shadowColor = `hsl(${bgHue + 55},100%,70%)`;
+  ctx.fillText('TRAILS', W / 2, H * 0.295 + W * 0.148);
+  ctx.restore();
+
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(190,240,140,0.72)';
+  ctx.font      = `${W * 0.042}px 'Segoe UI', sans-serif`;
+  ctx.fillText('LINK FLIP', W / 2, H * 0.535);
+  ctx.restore();
+
+  if (challengeScore > 0) {
+    ctx.save();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = `hsl(55,100%,68%)`;
+    ctx.font      = `bold ${W * 0.039}px 'Segoe UI', sans-serif`;
+    ctx.fillText(`Can you beat ${challengeScore}?`, W / 2, H * 0.60);
+    ctx.restore();
+  } else if (best > 0) {
+    ctx.save();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(255,255,255,0.38)';
+    ctx.font      = `${W * 0.036}px 'Segoe UI', sans-serif`;
+    ctx.fillText(`Best: ${best}`, W / 2, H * 0.60);
+    ctx.restore();
+  }
+
+  const pulse = 0.68 + 0.32 * Math.sin(Date.now() * 0.003);
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = `rgba(190,245,140,${pulse})`;
+  ctx.font      = `${W * 0.044}px 'Segoe UI', sans-serif`;
+  ctx.fillText('TAP TO START', W / 2, H * 0.81);
+  ctx.restore();
+}
+
+function drawPlaying() {
+  drawBg();
+  drawObstacles();
+  drawOrbs();
+  drawRunners();
+  drawLink();
+  drawParticles();
+  drawHUD();
+}
+
+function drawGameOver() {
+  drawBg();
+  drawParticles();
+
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle   = 'hsl(0,88%,62%)';
+  ctx.shadowColor = 'hsl(0,90%,55%)';
+  ctx.shadowBlur  = 22;
+  ctx.font        = `bold ${W * 0.085}px 'Segoe UI', sans-serif`;
+  ctx.fillText('GAME OVER', W / 2, H * 0.20);
+  ctx.restore();
+
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle   = 'white';
+  ctx.shadowColor = `hsl(${bgHue},100%,68%)`;
+  ctx.shadowBlur  = 28;
+  ctx.font        = `bold ${W * 0.20}px 'Segoe UI', sans-serif`;
+  ctx.fillText(score, W / 2, H * 0.385);
+  ctx.restore();
+
+  const isNew = score >= best && score > 0;
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle   = isNew ? 'hsl(55,100%,68%)' : 'rgba(255,255,255,0.42)';
+  ctx.shadowBlur  = isNew ? 14 : 0;
+  ctx.shadowColor = 'hsl(55,100%,68%)';
+  ctx.font        = `${W * 0.042}px 'Segoe UI', sans-serif`;
+  ctx.fillText(isNew ? 'NEW BEST!' : `Best: ${best}`, W / 2, H * 0.505);
+  ctx.restore();
+
+  if (maxCombo > 0) {
+    ctx.save();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(255,255,255,0.32)';
+    ctx.font      = `${W * 0.033}px 'Segoe UI', sans-serif`;
+    ctx.fillText(`Longest combo: ${maxCombo}`, W / 2, H * 0.558);
+    ctx.restore();
+  }
+
+  // PLAY AGAIN button
+  const btnY = H * 0.66;
+  ctx.save();
+  ctx.fillStyle   = `hsl(${bgHue},68%,48%)`;
+  ctx.shadowColor = `hsl(${bgHue},100%,60%)`;
+  ctx.shadowBlur  = 18;
+  rrect(W / 2 - 116, btnY - 29, 232, 58, 14);
+  ctx.fill();
+  ctx.fillStyle    = 'white';
+  ctx.shadowBlur   = 0;
+  ctx.font         = `bold ${W * 0.054}px 'Segoe UI', sans-serif`;
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('PLAY AGAIN', W / 2, btnY);
+  ctx.restore();
+
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(190,240,140,0.52)';
+  ctx.font      = `${W * 0.037}px 'Segoe UI', sans-serif`;
+  ctx.fillText('⇧ Share score', W / 2, H * 0.76);
+  ctx.restore();
+
+  bgHue = (bgHue + 0.4) % 360;
+}
+
+// ── Loop ──────────────────────────────────────────────────────────────────────
+let lastTs = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((ts - lastTs) / 1000, 0.033);
+  lastTs = ts;
+
+  if (phase === 'playing') update(dt);
+
+  // Keep particles alive in gameover
+  if (phase === 'gameover') {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vx *= 0.87; p.vy *= 0.87; p.vy += 90 * dt;
+      p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+    if (shakeAmt > 0.25) shakeAmt *= 0.78; else shakeAmt = 0;
+  }
+
+  const sx = shakeAmt > 0 ? (Math.random() - 0.5) * shakeAmt * 2 : 0;
+  const sy = shakeAmt > 0 ? (Math.random() - 0.5) * shakeAmt * 2 : 0;
+
+  ctx.save();
+  if (shakeAmt > 0) ctx.translate(sx, sy);
+  if      (phase === 'start')    drawStart();
+  else if (phase === 'playing')  drawPlaying();
+  else if (phase === 'gameover') drawGameOver();
+  ctx.restore();
+}
+
+// Init
+particles = []; obstacles = []; orbs = []; bgShapes = [];
+bgHue = 120; shakeAmt = 0;
+linkIsHigh  = true;
+linkTargetY = H * HIGH_YF;
+linkY       = H * HIGH_YF;
+linkVY      = 0;
+invuMs      = 0;
+freezeMs    = 0;
+repairOrb   = null;
+repairOrbAt = 60000;
+spawnTimer  = 1;
+initBg();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
